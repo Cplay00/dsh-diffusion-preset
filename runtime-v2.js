@@ -573,6 +573,27 @@ const QUERY_SYNONYMS = {
 
     const includeAllCats = !rawCat || rawCat === 'all' || rawCat === '*';
     const wantSkillsCat = includeAllCats || rawCat === 'skills' || rawCat.startsWith('skill:');
+    const selectorKnown = includeAllCats || rawCat === 'initial' || wantSkillsCat ||
+      inventory.categories.has(rawCat) ||
+      [...allToolsMap.values()].some(tool => {
+        const category = tool.category === 'initial' ? classifyTool(tool.name, semanticPolicy) : tool.category;
+        const source = tool.category === 'initial' ? classifyToolSource(tool.name, semanticPolicy) : tool.source;
+        return source?.toLowerCase() === rawCat ||
+          source?.toLowerCase().split(':')[0] === rawCat ||
+          category.toLowerCase() === rawCat ||
+          category.toLowerCase().split(':')[0] === rawCat ||
+          category.toLowerCase().split(':').slice(1).join(':') === rawCat;
+      });
+    if (!selectorKnown) {
+      return [
+        '# Call Directory · Lookup Results',
+        `- Search Criteria: category=\`${args.category || 'all'}\`, query=\`${args.query || '(none)'}\``,
+        `- No registered category, source or tool group matches \`${args.category}\`.`,
+        '- Use `call_directory({ action: "catalog" })` for the current category IDs, or search with `query`.',
+        '- If you meant a tool name, mount it with `action: "detail"` and `names`.',
+        '- Lookup only: no tools or skills were mounted.',
+      ].join('\n');
+    }
 
     /** Does one candidate belong to the category/source selector requested (if any)? */
     const inCategory = (tool, registered) =>
@@ -591,18 +612,24 @@ const QUERY_SYNONYMS = {
      * relaxed pass from surfacing an unrelated provider that merely repeats a common word.
      */
     const FIELD_WEIGHTS = { name: 6, category: 3, source: 2, description: 1 };
+    const IDENTITY_FIELDS = new Set(['name', 'category', 'source']);
     const scoreCandidate = hay => {
       let best = 0;
-      for (const [field, weight] of Object.entries(FIELD_WEIGHTS)) {
-        const text = hay[field];
+      let bestField = '';
+      for (const [fieldName, weight] of Object.entries(FIELD_WEIGHTS)) {
+        const text = hay[fieldName];
         if (!text) continue;
         let hits = 0;
         for (const term of terms) {
           if (term.alternatives.some(matches => matches(text))) hits++;
         }
-        if (hits) best = Math.max(best, hits * 100 + weight);
+        const score = hits ? hits * 100 + weight : 0;
+        if (score > best) {
+          best = score;
+          bestField = fieldName;
+        }
       }
-      return best;
+      return { score: best, field: bestField };
     };
     const termHits = hay => {
       let hits = 0;
@@ -633,7 +660,9 @@ const QUERY_SYNONYMS = {
           const matched = matchesQuery(searchText(`${tool.name} ${tool.category} ${tool.source ?? ''} ${tool.description}`), mode);
           if (!matched && !(queryCategory && (tool.category === queryCategory || tool.source === queryCategory || policy.categories[queryCategory]?.relatedTools?.includes(tool.name)))) continue;
           if (mode === 'any' && termHits(hay) < minHits) continue;
-          tool._score = scoreCandidate(hay);
+          const scored = scoreCandidate(hay);
+          tool._score = scored.score;
+          tool._bestField = scored.field;
           tool._hits = termHits(hay);
         }
         tools.push(tool);
@@ -646,7 +675,9 @@ const QUERY_SYNONYMS = {
             const matched = matchesQuery(searchText(`${skill.name} ${skill.description}`), mode);
             if (!matched) continue;
             if (mode === 'any' && termHits(hay) < minHits) continue;
-            skill._score = scoreCandidate(hay);
+            const scored = scoreCandidate(hay);
+            skill._score = scored.score;
+            skill._bestField = scored.field;
             skill._hits = termHits(hay);
           }
           skillHits.push(skill);
@@ -689,8 +720,8 @@ const QUERY_SYNONYMS = {
         if (fallbackLevel === 0) {
           // Collect once: every call re-walks all registered tools and skills.
           const loose = collectMatches('any', 1);
-          const keptTools = loose.tools.filter(tool => (tool._score ?? 0) >= 100 + FIELD_WEIGHTS.source);
-          const keptSkills = loose.skills.filter(skill => (skill._score ?? 0) >= 100 + FIELD_WEIGHTS.source);
+          const keptTools = loose.tools.filter(tool => IDENTITY_FIELDS.has(tool._bestField));
+          const keptSkills = loose.skills.filter(skill => IDENTITY_FIELDS.has(skill._bestField));
           if (keptTools.length || keptSkills.length) {
             result = { tools: keptTools, skills: keptSkills };
             fallbackLevel = 2;
@@ -705,7 +736,7 @@ const QUERY_SYNONYMS = {
     // reason the fallback ran, so only there does match strength lead (A–Z still breaks ties).
     const ordered = [...result.tools.map(item => ({ ...item, kind: 'tool' })), ...result.skills.map(item => ({ ...item, kind: 'skill' }))];
     /** True when the identity fields carry the match; prose-only hits are weaker evidence. */
-    const identityHit = item => (item._score ?? 0) >= 100 + FIELD_WEIGHTS.source;
+    const identityHit = item => IDENTITY_FIELDS.has(item._bestField);
     ordered.sort((a, b) => {
       if (fallbackLevel > 0) {
         const byClass = Number(identityHit(b)) - Number(identityHit(a));

@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.3.1 · 2026-12-14
+
+- **检索身份判定更准确**：回退排序与“仅描述命中”统计改为按最佳命中字段判断（名称、分类、来源、描述），而不是按加权总分。描述中覆盖多个检索词不再被误算成身份命中，二级回退也不会保留仅描述命中的候选。
+- **未知分类直接说明**：`lookup` 的 `category` 不匹配任何已注册分类、来源或工具组时，报告会明确说明选择器无效，并给出 `catalog` 查看分类、`query` 检索或 `detail` 按名挂载的路径，不再返回容易被误读为空结果的通用提示。
+- 新增回归：描述型多词命中、未知分类选择器。
+
 ## 1.3.0 · 2026-12-14
 
 - **修复 #1：`schedule_edit` 无法挂载导致 `catalog` 空转**。DSH `0.2.2-rc5` 的定时任务工具已改为 `schedule_create` / `schedule_list` / `schedule_view` / `schedule_edit`，旧分类表只认识 `schedule_update` / `schedule_delete`。`schedule_edit` 因此被归入泛化的 `plugin:schedule` 分类，挂载 `schedule` 分类时只带出 create/list，模型随后反复调用 `catalog` 而始终拿不到 edit/view。现补全分类成员，并让 `schedule_*`、`office_*`、`user_terminal_*` 前缀自动归入对应核心分类，避免宿主再次改名时同类回归。实测在 DSH `0.2.2-rc5` 上挂载 `schedule` 分类一次带出 4 个工具，下一步可直接调用 `schedule_edit`。
