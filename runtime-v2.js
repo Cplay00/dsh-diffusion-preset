@@ -153,6 +153,75 @@ function directoryStage(args = {}) {
   return args.category?.trim() || args.query?.trim() ? 'lookup' : 'catalog';
 }
 
+/**
+ * Read the newest model-visible user request of a session. Only genuine user
+ * and scheduled messages qualify: runtime context, skill catalogs, compaction
+ * summaries and loop-guard reminders are not the request whose named
+ * capability a repeated overview should resolve.
+ */
+function recentUserText(agent) {
+  const session = agent?.session;
+  if (!session || typeof session.eventAt !== 'function') return { text: '', seq: -1 };
+  for (let i = session.seq - 1; i >= 0; i--) {
+    let event;
+    try { event = session.eventAt(i); } catch { break; }
+    if (event?.type !== 'user/message') continue;
+    const kind = event.data?.source?.kind;
+    if (kind !== undefined && kind !== 'user' && kind !== 'schedule') continue;
+    const content = event.data?.content;
+    if (!Array.isArray(content)) continue;
+    const text = content
+      .filter(part => part?.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('\n');
+    if (text.trim()) return { text, seq: i };
+  }
+  return { text: '', seq: -1 };
+}
+
+/** Registered capability names named as whole tokens in the request, newest mention first. */
+function mentionedToolNames(text, inventory) {
+  if (!text) return [];
+  const lowerText = text.toLowerCase();
+  const matches = [];
+  for (const name of inventory.allToolsMap.keys()) {
+    if (name === 'call_directory') continue;
+    const lowerName = name.toLowerCase();
+    let from = 0;
+    let lastIndex = -1;
+    while (from <= lowerText.length) {
+      const index = lowerText.indexOf(lowerName, from);
+      if (index < 0) break;
+      const before = index > 0 ? lowerText[index - 1] : '';
+      const after = lowerText[index + lowerName.length] ?? '';
+      if (!/[a-z0-9_]/i.test(before) && !/[a-z0-9_]/i.test(after)) lastIndex = index;
+      from = index + lowerName.length;
+    }
+    if (lastIndex >= 0) matches.push({ name, index: lastIndex, length: name.length });
+  }
+  return matches.sort((a, b) => b.index - a.index || b.length - a.length || compareNames(a.name, b.name));
+}
+
+/** Text the model itself produced just before the repeated call, newest first. */
+function recentAssistantText(agent, maxMessages = 2) {
+  const session = agent?.session;
+  if (!session || typeof session.eventAt !== 'function') return '';
+  const parts = [];
+  for (let i = session.seq - 1; i >= 0 && parts.length < maxMessages; i--) {
+    let event;
+    try { event = session.eventAt(i); } catch { break; }
+    if (event?.type !== 'assistant/message') continue;
+    const content = event.data?.message?.content;
+    if (!Array.isArray(content)) continue;
+    const text = content
+      .filter(part => part?.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text)
+      .join('\n');
+    if (text.trim()) parts.push(text);
+  }
+  return parts.join('\n');
+}
+
 /** Install or join the hook where this service actually defines its view. */
 function ensureViewHook(rawTools) {
   let hostObj = rawTools;
@@ -247,6 +316,7 @@ export function apply(ctx, config = {}) {
         inFlight: new Set(),
         excluded: new Set(),
         unlockAll: false,
+        directoryLoop: { key: '', count: 0, userSeq: -1, assisted: false },
       };
       agentStates.set(agent, state);
       // If created by a parent agent in Diffusion Mode, inherit parent's unlocked tools
@@ -619,8 +689,8 @@ const QUERY_SYNONYMS = {
         if (fallbackLevel === 0) {
           // Collect once: every call re-walks all registered tools and skills.
           const loose = collectMatches('any', 1);
-          const keptTools = loose.tools.filter(tool => (tool._score ?? 0) >= 100 + FIELD_WEIGHTS.category);
-          const keptSkills = loose.skills.filter(skill => (skill._score ?? 0) >= 100 + FIELD_WEIGHTS.category);
+          const keptTools = loose.tools.filter(tool => (tool._score ?? 0) >= 100 + FIELD_WEIGHTS.source);
+          const keptSkills = loose.skills.filter(skill => (skill._score ?? 0) >= 100 + FIELD_WEIGHTS.source);
           if (keptTools.length || keptSkills.length) {
             result = { tools: keptTools, skills: keptSkills };
             fallbackLevel = 2;
@@ -635,7 +705,7 @@ const QUERY_SYNONYMS = {
     // reason the fallback ran, so only there does match strength lead (A–Z still breaks ties).
     const ordered = [...result.tools.map(item => ({ ...item, kind: 'tool' })), ...result.skills.map(item => ({ ...item, kind: 'skill' }))];
     /** True when the identity fields carry the match; prose-only hits are weaker evidence. */
-    const identityHit = item => (item._score ?? 0) >= 100 + FIELD_WEIGHTS.category;
+    const identityHit = item => (item._score ?? 0) >= 100 + FIELD_WEIGHTS.source;
     ordered.sort((a, b) => {
       if (fallbackLevel > 0) {
         const byClass = Number(identityHit(b)) - Number(identityHit(a));
@@ -1117,6 +1187,117 @@ const QUERY_SYNONYMS = {
     };
   }
 
+  function directoryLoopSignature(stage, args) {
+    // Catalog ignores every argument, so any two catalog calls in one request
+    // are the same read-only overview. Lookup ignores names but keeps its
+    // query/category and page window.
+    if (stage === 'catalog') return 'catalog';
+    return JSON.stringify({
+      stage,
+      category: typeof args.category === 'string' ? args.category.trim().toLowerCase() : '',
+      query: typeof args.query === 'string' ? args.query.trim().toLowerCase() : '',
+      offset: Number.isFinite(Number(args.offset)) ? Math.floor(Number(args.offset)) : 0,
+      limit: Number.isFinite(Number(args.limit)) ? Math.floor(Number(args.limit)) : 0,
+    });
+  }
+
+  function trackDirectoryLoop(agent, stage, args, userSeq) {
+    const loop = getAgentState(agent).directoryLoop;
+    if (loop.userSeq !== userSeq) {
+      loop.userSeq = userSeq;
+      loop.key = '';
+      loop.count = 0;
+      loop.assisted = false;
+    }
+    const key = directoryLoopSignature(stage, args);
+    if (loop.key === key) {
+      loop.count++;
+    } else {
+      loop.key = key;
+      loop.count = 1;
+      loop.assisted = false;
+    }
+    return loop;
+  }
+
+  function resetDirectoryLoop(agent) {
+    const loop = getAgentState(agent).directoryLoop;
+    loop.key = '';
+    loop.count = 0;
+    loop.assisted = false;
+  }
+
+  /**
+   * A repeated read-only overview is a model loop, not new information. Resolve
+   * a capability named in the request once, then return a compact response that
+   * names the next action instead of repeating the same catalog.
+   */
+  async function catalogLoopReport(inventory, agent, userText, loop, signal) {
+    const available = [...inventory.allToolsMap.values()]
+      .filter(tool => controller.isToolVisible(agent, tool.name))
+      .map(tool => tool.name)
+      .sort(compareNames);
+    const userMentions = mentionedToolNames(userText, inventory);
+    const fromUser = userMentions.length > 0;
+    const mentioned = fromUser ? userMentions : mentionedToolNames(recentAssistantText(agent), inventory);
+    const locked = mentioned.filter(item => !controller.isToolVisible(agent, item.name));
+    const ready = mentioned.filter(item => controller.isToolVisible(agent, item.name));
+    const nameList = (names, limit = 12) => {
+      const shown = names.slice(0, limit).map(name => `\`${name}\``).join(', ');
+      return names.length > limit ? `${shown} … (+${names.length - limit} more)` : shown;
+    };
+    const lines = [
+      '# Call Directory · Overview (repeated)',
+      '',
+      'This is the same read-only overview. Repeating `catalog` does not mount or execute anything by itself.',
+    ];
+
+    if (locked.length > 0 && !loop.assisted) {
+      const names = locked.slice(0, 3).map(item => item.name);
+      loop.assisted = true;
+      let detail;
+      try {
+        detail = await executeDetailAndUnlock(inventory, { names }, agent, signal);
+      } catch {
+        lines.push(
+          '',
+          `Automatic mounting of ${nameList(names)} failed. Mount it explicitly with \`call_directory({ action: "detail", names: [${JSON.stringify(names[0])}] })\` before calling it.`
+        );
+      }
+      if (detail) {
+        lines.push(
+          '',
+          `${fromUser ? 'The current request names' : 'Your previous message names'} ${nameList(names)}, which ${names.length === 1 ? 'was' : 'were'} not available. ${names.length === 1 ? 'It has' : 'They have'} been mounted now.`,
+          '',
+          detail.text,
+          '',
+          'Call the mounted capability directly in the next step. Do not call `catalog` again with the same arguments.'
+        );
+        return { report: lines.join('\n'), unlocked: detail.unlocked, loadedSkills: detail.loadedSkills };
+      }
+    }
+
+    if (ready.length > 0) {
+      lines.push(
+        '',
+        `Already available and directly callable: ${nameList(ready.map(item => item.name), 10)}.`,
+        'Call the capability directly now; do not call `catalog` again with the same arguments.'
+      );
+    } else {
+      lines.push(
+        '',
+        available.length > 0 ? `Available now: ${nameList(available, 20)}.` : 'No tools are available beyond the initial set.',
+        'To use another capability, mount its exact name with `call_directory({ action: "detail", names: ["<exact name>"] })`, or call a registered capability by name.',
+        'Do not repeat `catalog`: choose an available tool, mount a specific name, or answer the user.'
+      );
+    }
+    const categoryCount = [...inventory.categories.values()]
+      .filter(category => category.tools.length > 0 || category.skills.length > 0).length;
+    const extendedCount = [...inventory.allToolsMap.values()].filter(tool => tool.category !== 'initial').length;
+    lines.push('', `The extended inventory still contains ${extendedCount} tools and ${inventory.skills.length} skills across ${categoryCount} categories.`);
+    return { report: lines.join('\n'), unlocked: [], loadedSkills: [] };
+  }
+
   // Register the call_directory tool in this preset's scope
   ctx.tools.register({
     name: 'call_directory',
@@ -1200,12 +1381,30 @@ const QUERY_SYNONYMS = {
       }
       const agent = exec?.agent;
       const signal = exec?.signal;
+      const stage = directoryStage(args);
+      const owned = Boolean(agent && controller.ownsAgent(agent));
+      const user = owned ? recentUserText(agent) : { text: '', seq: -1 };
+      let loop;
+      if (owned && (stage === 'catalog' || stage === 'lookup')) {
+        loop = trackDirectoryLoop(agent, stage, args, user.seq);
+      } else if (owned) {
+        resetDirectoryLoop(agent);
+      }
       const inventory = await buildInventory(agent ?? presetScopeKey, signal);
 
       const normNames = normalizeTokenList(args.names || args.unload);
-      const stage = directoryStage(args);
 
       if (stage === 'catalog') {
+        if (loop && loop.count >= 2) {
+          const broken = await catalogLoopReport(inventory, agent, user.text, loop, signal);
+          return {
+            stage: 'catalog',
+            unlocked: broken.unlocked,
+            unloaded: [],
+            loadedSkills: broken.loadedSkills,
+            report: broken.report,
+          };
+        }
         const report = renderCatalogStage(inventory, agent ?? presetScopeKey);
         return {
           stage: 'catalog',
@@ -1217,7 +1416,17 @@ const QUERY_SYNONYMS = {
       }
 
       if (stage === 'lookup') {
-        const report = renderLookupStage(inventory, args);
+        const baseReport = renderLookupStage(inventory, args);
+        const report = loop && loop.count >= 3
+          ? [
+            '# Call Directory · Lookup (repeated)',
+            '',
+            'The same lookup already returned these candidates; repeating it will not change the result.',
+            'Try a different query, a category, or mount an exact name with `detail`.',
+            '',
+            baseReport,
+          ].join('\n')
+          : baseReport;
         return {
           stage: 'lookup',
           unlocked: [],
@@ -1477,7 +1686,7 @@ const QUERY_SYNONYMS = {
       }
 
       const family = classifyTool(toolName, policy);
-      const msg = `Diffusion Mode Guard: Tool "${toolName}" is installed in this harness (${family}) but is not mounted in this session.\nDirectory actions: lookup metadata with \`${directoryCall}({ action: "lookup", query: "${toolName}" })\`, or mount directly with \`${directoryCall}({ action: "detail", names: [${JSON.stringify(toolName)}] })\`.`;
+      const msg = `Diffusion Mode Guard: Tool "${toolName}" is registered in this harness (${family}) but is NOT available in this session yet. The call was not executed.\nMake it available now: \`${directoryCall}({ action: "detail", names: [${JSON.stringify(toolName)}] })\`. Then call "${toolName}" directly in the next step; do not call the catalog overview for this.`;
       return {
         kind: 'deny',
         reason: msg,
@@ -1512,7 +1721,7 @@ const QUERY_SYNONYMS = {
       !controller.isToolVisible(agent, toolName) &&
       viewHook.unfilteredView(agent).visible.has(toolName)
     ) {
-      const msg = `Error: Tool "${toolName}" exists in this harness but is currently locked in Diffusion Mode. Directory actions: lookup metadata via \`${directoryCall}({ action: "lookup", query: "${toolName}" })\` or call \`${directoryCall}({ action: "detail", names: [${JSON.stringify(toolName)}] })}\` to unlock it.`;
+      const msg = `Error: Tool "${toolName}" is registered in this harness but is NOT available in Diffusion Mode yet. Make it available with \`${directoryCall}({ action: "detail", names: [${JSON.stringify(toolName)}] })\`, then call "${toolName}" directly; do not use the catalog overview for this.`;
       return {
         kind: 'block',
         feedback: [{ type: 'text', text: msg }],

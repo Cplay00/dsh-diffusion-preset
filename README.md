@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/Cplay00/dsh-diffusion-preset/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/topic-dsh--plugin-orange.svg" alt="dsh-plugin"></a>
-  <a href="https://github.com/Cplay00/dsh-diffusion-preset"><img src="https://img.shields.io/badge/version-1.2.7-emerald.svg" alt="Version"></a>
+  <a href="https://github.com/Cplay00/dsh-diffusion-preset"><img src="https://img.shields.io/badge/version-1.3.0-emerald.svg" alt="Version"></a>
 </p>
 
 [English](#english) | [中文说明](#中文说明) | [更新日志](CHANGELOG.md)
@@ -32,6 +32,7 @@
 - **精确挂载**：默认按工具的精确名称挂载，不自动带出兄弟工具、团队工具或整个插件。技能加载默认只提供说明；伴生依赖与领域推断均可显式配置；
 - **分类浏览**：使用 `category` 检索分类候选，再用 `names` 选择当前操作需要的精确名称。分类别名和 `names: ["*"]` 仍支持显式整组展开；
 - **安全门禁拦截**：强化 `tools/pre-execute` 监听门禁，若模型误调未解锁工具，拦截执行并返回当前状态、检索及挂载语法；
+- **重复概览自愈**：连续两次相同的 `catalog` 不再返回同一份大纲。若当前用户／计划消息或模型上一条回复点明了某个已注册但未挂载的能力，目录会直接挂载它并返回 Schema；否则返回压缩的下一步提示，明确要求直接调用或按名挂载，避免模型在概览上空转；
 - **动态收敛**：重型任务完成后，支持通过 `unload` 卸载特定工具或 `reset` 一键重置回极简状态，保持长程会话干爽。
 
 ---
@@ -100,6 +101,16 @@ dsh plugin add Cplay00/dsh-diffusion-preset
 4. **按需收拢 (`unload` / `reset`)** —— 阶段结束后再评估是否卸载；小型、可复用的工具可以保留，不必每次读取后都多调用一次清理。
 
 初始工具可以直接调用，已知工具名称可以直接挂载；`lookup` 提供只读检索，`catalog` 提供分类概览。预设仅说明这些操作的作用，不规定专用工具、终端、技能或协作能力的使用顺序。具体调用仍遵循实际注册说明、用户／工作区规则及宿主权限。
+
+#### 重复概览保护
+
+`catalog` 是只读概览；重复调用它不会改变可用性。为打断模型在概览上的空转，连续第二次相同的 `catalog` 会改用压缩响应：
+
+- 若当前用户消息、计划消息或模型上一条文本点明了某个已注册但未挂载的能力（例如 `schedule_edit`），目录会直接挂载它并返回完整参数 Schema，随后模型可直接调用；
+- 若该能力已经可用，响应会明确列出并提示直接调用；
+- 若没有可解析的能力名，响应只保留可用工具与下一步动作，并要求不要再用相同参数重复 `catalog`。
+
+该保护不改变首次 `catalog` 的只读语义，也不代替 `detail`：正常发现流程仍是 `catalog → lookup/detail → 直接调用`。`lookup` 的完全相同查询连续第三次也会附加重复提示。
 
 #### 按分类查看原生描述与兜底说明
 
@@ -344,7 +355,7 @@ Windows 默认开放已注册的 `pwsh`。如果宿主也注册了 `win_bash`，
 | `guide` | `false` 关闭系统提示中的运行时说明；目录中的分类说明由 `categoryGuidance` 独立控制。 |
 | `promptRiskControl` | 默认 `neutral`。仅对已知会触发上游累计式内容筛查的 DSH 宿主提示段与两条运行时上下文标识做中性化重写；`strip` 直接移除这些段与上下文；`false` 保留宿主原文。按段名 + 签名匹配，宿主改写措辞时自动跳过。 |
 | `usageReminder` | 自定义目录尾部说明，或用 `false` 关闭；默认只说明分类、排序和挂载语义，不推荐分类、工具或提供方。 |
-| `autoUnlockOnDemand` | 默认 `false`。设为 `true` 时，模型直接调用已注册但未挂载的工具会先自动挂载再放行，而不是返回门禁拒绝；被放行的工具会记录到会话日志，`unload` 仍可卸载。 |
+| `autoUnlockOnDemand` | 默认 `false`。设为 `true` 时，模型直接调用已注册但未挂载的工具会先自动挂载再放行，而不是返回门禁拒绝。自动挂载只作用于当前会话，不写入会话日志，恢复会话后需要重新挂载；`unload` 仍可卸载。 |
 
 例如运行时配置：
 
@@ -408,6 +419,7 @@ Traditional AI agent workflows inject full schemas for dozens of tools and volum
 - **Efficient, Read-Only Lookup**: Multilingual search with synonym expansion returns matching candidates with concise summaries. Lookup never dumps heavy parameter schemas or skill bodies.
 - **Graded Search Fallback**: When no entry matches every term, lookup first accepts the entries covering the most terms, then narrows to entries matched on name, kind or source. A term that matches nothing anywhere is reported as such instead of being relaxed away, and results state how many entries matched only in prose.
 - **Execution Guard**: Pre-execution gate intercepts locked tool calls before dispatch, reporting visibility state and lookup/mount syntax.
+- **Repeated-Overview Recovery**: A second identical `catalog` no longer repeats the same overview. If the current user or scheduled message, or the model's previous text, names a registered but unmounted capability, the directory mounts it and returns its schema; otherwise it returns a compact next-action response that tells the model to call or mount instead of repeating the overview. An identical `lookup` receives the same warning on its third consecutive call.
 - **Unaided Discovery Keeps Working**: Because the guide names nothing, capability discovery stays driven by the task and the directory rather than by a preselected tool.
 - **Dynamic Unloading**: Supports `action: "unload"` and `action: "reset"` to prune tokens during long-horizon sessions.
 - **Dual Preset Architectures**: Works out-of-the-box in both Native Function Calling and PTC (Programmable Tool Calling) environments.
@@ -429,6 +441,8 @@ Select **"Diffusion Mode"** or **"Diffusion Mode (PTC)"** when launching a sessi
 In Native mode, call the registered `call_directory` tool with a JSON argument object. In PTC mode, call `run_code` and execute `await tools.call_directory(args)` inside its `code`; use newly mounted bindings in the **next** `run_code` call.
 
 Use explicit actions for clarity: `{"action":"lookup","query":"read file"}` discovers candidates; `{"action":"detail","names":["read"]}` mounts the selected tool. Then invoke `read` separately using its actual schema. Mounting does not execute a business operation. Categories and wildcards in `names` deliberately select whole sets; choose exact names for precise mounting and unloading.
+
+A second identical `catalog` is treated as a repeated overview rather than a fresh request. If the current user or scheduled message, or the model's previous text, names a registered but unmounted capability, that capability is mounted and its schema returned; otherwise the response is compact and names the next action. The first `catalog` remains read-only, and an identical `lookup` receives a repeat warning on its third consecutive call.
 
 Registered tool and skill descriptions take precedence over preset category copy. The overview uses neutral category IDs and tool/skill counts; lookup/detail shows each callable's own description rather than promoting one provider's wording into a shared category summary. Only categories with no registered descriptions receive preset titles, summaries and focused **Category Notes** fallback descriptions. Blank effective-schema descriptions fall back to the tool registration. Functional categories such as `design` and `web-search` retain source metadata, and full legacy source IDs retain provider-only selection. `guidance` and `categoryGuidance` customize fallback recipes; `categoryGuidance: false` disables them. These settings never mount tools or install services.
 

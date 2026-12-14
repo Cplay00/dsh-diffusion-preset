@@ -1,5 +1,16 @@
 # 更新日志
 
+## 1.3.0 · 2026-12-14
+
+- **修复 #1：`schedule_edit` 无法挂载导致 `catalog` 空转**。DSH `0.2.2-rc5` 的定时任务工具已改为 `schedule_create` / `schedule_list` / `schedule_view` / `schedule_edit`，旧分类表只认识 `schedule_update` / `schedule_delete`。`schedule_edit` 因此被归入泛化的 `plugin:schedule` 分类，挂载 `schedule` 分类时只带出 create/list，模型随后反复调用 `catalog` 而始终拿不到 edit/view。现补全分类成员，并让 `schedule_*`、`office_*`、`user_terminal_*` 前缀自动归入对应核心分类，避免宿主再次改名时同类回归。实测在 DSH `0.2.2-rc5` 上挂载 `schedule` 分类一次带出 4 个工具，下一步可直接调用 `schedule_edit`。
+- **重复概览保护**：连续第二次相同的 `catalog` 不再返回同一份大纲。若当前用户／计划消息或模型上一条文本点明了某个已注册但未挂载的能力，目录会直接挂载它并返回完整 Schema；已可用则明确列出并提示直接调用；无法解析能力名时返回压缩的下一步动作，并要求不要再用相同参数重复 `catalog`。相同 `lookup` 连续第三次也会附加重复提示。首次 `catalog` 仍保持只读语义。
+- **门禁文案更明确**：未挂载工具被拦截时明确说明调用未执行、当前不可用，并只给出 `detail` 挂载后直接调用的路径，避免模型把“已注册”误读为“已挂载”后转向 `catalog`。
+- **分类补全**：`file` 纳入 `apply_patch` / `str_replace_editor`，`file-search` 纳入 `lsp`，`subagent` 纳入 `subagent_oar` / `list_subagent_models`，`terminal` 纳入 `user_terminal_list` / `user_terminal_read`，`task` 纳入 `propose_action`；`office_*` 归入 `office`，`stagehand_*` 归入 `browser`。`schedule` 别名补充 `scheduled` / `cron` / `定时任务` / `计划任务`。
+- **MCP 来源解析**：服务名含单下划线时，按最后一个 `__` 分隔服务器与工具，避免 `mcp__my_server__query` 被截成 `mcp:my`。
+- **检索回退身份判定**：名称、分类、来源命中都算身份匹配，不再把仅来源命中误判为“仅描述命中”。
+- **文档修正**：`autoUnlockOnDemand` 的自动挂载只作用于当前会话，不写入会话日志；恢复会话后需重新挂载。
+- 新增回归：分类成员与作用域挂载、重复 `catalog` 自愈、用户消息重置、模型自述意图回退、重复 `lookup` 提示、MCP 下划线服务名。另以真实 DSH `0.2.2-rc5` headless 会话和脚本化模型验证了挂载、Schema 回传与下一轮直接调用。
+
 ## 1.2.7 · 2026-11-23
 
 - **宿主提示风控兼容层**：新增 `promptRiskControl`，默认 `neutral`。按段名 + 签名匹配 DSH 宿主注入的四段运行时说明（`harness:source`、`app:web-surface`、`tool:pty-panel`、`ui:deliverable-file-references`）以及两条运行时上下文标识，将其重写为保留语义、去掉品牌与内部实现细节的中性文本；`strip` 直接移除这些段与上下文，`false` 保留宿主原文。签名不匹配时原样放行，不触碰用户自定义提示词、未知提示段或工具 Schema。

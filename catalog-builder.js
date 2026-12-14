@@ -30,14 +30,14 @@ export const CATEGORY_META = {
     title: 'File Operations',
     summary: 'Read, write and edit files; select the working directory.',
     guidance: 'File operations read ranges, edit existing content, write files or select a working directory. Each operation has its own path and parameter contract.',
-    tools: new Set(['read', 'write', 'edit', 'working_directory']),
+    tools: new Set(['read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'working_directory']),
   },
   'file-search': {
     source: 'core:search',
     title: 'File & Code Search',
     summary: 'Find files and search code without mounting file mutation tools.',
     guidance: 'Filename/pattern search and content search return matches within the supplied root. Discovery does not modify matching files.',
-    tools: new Set(['glob', 'grep']),
+    tools: new Set(['glob', 'grep', 'lsp']),
   },
   'subagent': {
     source: 'core:subagent',
@@ -45,7 +45,7 @@ export const CATEGORY_META = {
     summary: 'Start or fork bounded agents; control scope follows each registered tool schema. Team-only controls do not track independent subagents.',
     guidance: 'Launchers create independent agents or forks with different context inputs. Control and reporting scope is defined by each registered tool; Team-only controls do not track independent subagents.',
     tools: new Set([
-      'subagent', 'subagent_fork', 'send_message', 'interrupt_agent', 'list_agents',
+      'subagent', 'subagent_fork', 'subagent_oar', 'send_message', 'interrupt_agent', 'list_agents', 'list_subagent_models',
     ]),
   },
   'team': {
@@ -77,7 +77,7 @@ export const CATEGORY_META = {
     title: 'Planning & Clarification',
     summary: 'Track a task list, ask questions, and submit a plan for approval.',
     guidance: 'Task lists, questions and plan submission are distinct operations. A status message or task list does not confer approval.',
-    tools: new Set(['todo_write', 'ask_user_question', 'exit_plan_mode']),
+    tools: new Set(['todo_write', 'ask_user_question', 'exit_plan_mode', 'propose_action']),
   },
   'goal': {
     source: 'core:goal',
@@ -98,7 +98,17 @@ export const CATEGORY_META = {
     title: 'Scheduled Tasks',
     summary: 'Create, inspect, update and delete scheduled tasks.',
     guidance: 'Schedules describe future or recurring actions with an explicit time zone and lifecycle. Scheduling is distinct from an ongoing task.',
-    tools: new Set(['schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete']),
+    tools: new Set([
+      'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
+      'schedule_update', 'schedule_delete',
+    ]),
+  },
+  'office': {
+    source: 'core:office',
+    title: 'Office Documents & Spreadsheets',
+    summary: 'Automate spreadsheets, documents, presentations, and registered office conversions.',
+    guidance: 'Office operations address native documents, workbooks, units, sheets or ranges; conversion, recalculation, and rendering are separate operations.',
+    tools: new Set(['office_convert', 'office_recalculate', 'office_render']),
   },
   'web-search': {
     source: 'core:web',
@@ -126,7 +136,7 @@ export const CATEGORY_META = {
     title: 'Shell & Terminals',
     summary: 'Execute shell commands and manage persistent terminal sessions.',
     guidance: 'Shell execution and persistent terminal sessions have separate contracts. Session controls address a specific terminal handle and its state.',
-    tools: new Set(['bash', 'win_bash', 'pwsh', 'persistent_bash', 'persistent_pwsh', ...PERSISTENT_TERMINAL_TOOLS]),
+    tools: new Set(['bash', 'win_bash', 'pwsh', 'persistent_bash', 'persistent_pwsh', 'user_terminal_list', 'user_terminal_read', ...PERSISTENT_TERMINAL_TOOLS]),
   },
   'session': {
     source: 'core:session',
@@ -172,6 +182,8 @@ export const CATEGORY_ALIASES = {
   jobs: 'job',
   job: 'job',
   schedule: 'schedule',
+  scheduled: 'schedule',
+  cron: 'schedule',
   plan: 'task',
   goal: 'goal',
   '任务': 'task',
@@ -180,6 +192,8 @@ export const CATEGORY_ALIASES = {
   '目标': 'goal',
   '后台任务': 'job',
   '定时': 'schedule',
+  '定时任务': 'schedule',
+  '计划任务': 'schedule',
 
   // Core: web
   web: 'web-search',
@@ -425,6 +439,10 @@ export const KNOWN_PLUGIN_FAMILIES = [
     id: 'browser',
     source: 'plugin:browser',
     prefix: 'browser_',
+    exact: new Set([
+      'stagehand_act', 'stagehand_extract', 'stagehand_navigate',
+      'stagehand_observe', 'stagehand_screenshot', 'stagehand_tabs',
+    ]),
     title: 'In-Session Browser Automation (Browser)',
     summary: 'Control browser tabs: navigate, snapshot DOM, click, type, screenshot, and inspect network/console logs.',
     guidance: 'Browser operations address a browser, tab and current page state. Element references and their validity follow the registered browser contract.',
@@ -518,6 +536,7 @@ export const SOURCE_CATEGORIES = {
   'core:goal': 'goal',
   'core:job': 'job',
   'core:schedule': 'schedule',
+  'core:office': 'office',
   'core:dev': 'dev',
   'core:terminal': 'terminal',
   'core:session': 'session',
@@ -706,9 +725,12 @@ export function inferSkillCompanions(skill) {
 export function classifyToolSource(toolName, policy = createCatalogPolicy()) {
   if (policy.initialTools.has(toolName)) return 'initial';
   if (toolName.startsWith('mcp__')) {
-    const parts = toolName.split('__');
-    const server = (parts[1] || 'unknown').toLowerCase();
-    return `mcp:${server}`;
+    // Server names may contain single underscores, so the separator is the last
+    // double underscore before the tool segment rather than the first one.
+    const rest = toolName.slice(5);
+    const separator = rest.lastIndexOf('__');
+    const server = (separator > 0 ? rest.slice(0, separator) : rest).toLowerCase();
+    return `mcp:${server || 'unknown'}`;
   }
   if (
     toolName === 'list_mcp_resources' ||
@@ -724,6 +746,12 @@ export function classifyToolSource(toolName, policy = createCatalogPolicy()) {
   for (const [catId, meta] of Object.entries(policy.categories)) {
     if (meta.tools.has(toolName)) return meta.source ?? catId;
   }
+
+  // Core tool families whose names are stable but whose exact members change
+  // across host releases. Prefixes keep renamed siblings in the same category.
+  if (toolName.startsWith('schedule_')) return 'core:schedule';
+  if (toolName.startsWith('office_')) return 'core:office';
+  if (toolName.startsWith('user_terminal_')) return 'core:terminal';
 
   // Dynamic heuristics for tools discovered from installed plugins
   const lower = toolName.toLowerCase();
