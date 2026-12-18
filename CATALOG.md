@@ -63,9 +63,13 @@ These actions have separate effects and do not impose a sequence. In PTC, `await
 | `dev` | `dev`, `git` | Worktrees & Harness Management | Worktrees and inspection of harness services/plugin state. Plugin market operations belong to `market`; ops tools belong to `ops`. |
 | `terminal` | `terminal`, `shell` | Shell & Terminals | Execute shell commands and manage persistent terminal sessions. |
 | `session` | `session` | Session History | Search and inspect historical events. |
+| `session-control` | `会话消息` | Session Messaging | Send a message to an independent session on explicit user request. |
+| `exec-host` | `hosts`, `执行主机` | Execution Hosts | List hosts or change the execution host for subsequent calls. |
 | `skills` | `skills` | Domain Skills Repository | Complete domain workflows, coding standards, and best practices (Office, design, analysis, etc.). |
 
-Functional categories are shared by Native and PTC and only appear when their tools are registered in the current scope. Exact installed tool names take precedence over aliases. Native exposes mounted function schemas; PTC exposes mounted SDK bindings through `run_code`. Mounting does not execute those tools.
+Native and PTC share the same functional categories. Only registered tools appear. An exact tool in `names` selects that tool. An explicit `category` with no names expands the corresponding category even when a skill or tool shares its name. Native exposes function schemas and PTC exposes SDK bindings in the next model step.
+
+On DSH 0.3, the host registers `document_convert`, `document_render` and `document_recalculate` after the `office` skill activates. When needed, mount `skill`, call it with `{ "name": "office" }`, then select the `office` category. Reading `skill:office` through the directory alone returns instructions.
 
 ---
 
@@ -84,7 +88,7 @@ Candidate lines show functional categories and source IDs. Legacy full source se
 
 ## 💡 Prompt Engineering & Context Economy
 
-1. **Neutral Discovery & Collaboration Contracts**: Initial guidance lists all registered tool category IDs in the requesting scope in A–Z order, without highlighting collaboration or mounting schemas. The preset supplies no delegation, parallelism or team-size policy. Known exact names can be mounted directly, and zero keyword matches do not establish absence. Team lookup also returns registered shared control candidates while preserving their category, source and native descriptions; explicit category mounts retain their own tool sets. Mounted tools expose their contracts, and assigned members retain host identity and rules.
+1. **Neutral Discovery & Collaboration Contracts**: Initial guidance gives a count of extended tool categories. The directory lists their IDs in A–Z order. The preset supplies no delegation, parallelism or team-size policy. Known exact names can be mounted directly, and zero keyword matches do not establish absence. Team lookup also returns registered shared control candidates while preserving their category, source and native descriptions; explicit category mounts retain their own tool sets. Mounted tools expose their contracts, and assigned members retain host identity and rules.
 2. **Domain Skills (`skills`)**: Lookup returns registered metadata; loading returns instructions. Skill dependencies use explicit `skillCompanions` mappings (empty by default); domain inference requires `inferSkillCompanions: true`.
 3. **Visibility State**: `unload` removes selected tools and `reset` restores the initial surface. Neither operation erases conversation history or changes host permissions.
 

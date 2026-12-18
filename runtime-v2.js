@@ -1,5 +1,5 @@
 import {
-  buildCompleteInventory, createCatalogPolicy, firstLineSummary, compareNames,
+  buildCompleteInventory, createCatalogPolicy, firstLineSummary, compareNames, registrationView, REGISTRY_HOOK,
   getScopeOf, normalizeTokenList, quickUnlockLines, renderSkillContent, unwrapService,
   inferSkillCompanions, classifyTool, classifyToolSource, getCategoryGuidance, toolsForSource, CATEGORY_META, PERSISTENT_TERMINAL_TOOLS,
 } from './catalog-builder.js';
@@ -8,7 +8,11 @@ export const name = 'diffusion-controller';
 export const inject = ['tools', 'systemPrompt', 'skills', 'workingDirectory'];
 const VIEW_HOOK_SYM = Symbol.for('dsh.diffusion.viewHook.v3');
 // DSH groups some native tool instructions under a shared section name.
-const TOOL_PROMPT_TOOLS = { jobs: CATEGORY_META.job.tools, pty: PERSISTENT_TERMINAL_TOOLS, 'session-query': CATEGORY_META.session.tools, goal: CATEGORY_META.goal.tools };
+const TOOL_PROMPT_TOOLS = {
+  jobs: CATEGORY_META.job.tools, pty: PERSISTENT_TERMINAL_TOOLS, 'session-query': CATEGORY_META.session.tools,
+  goal: CATEGORY_META.goal.tools, schedule: CATEGORY_META.schedule.tools,
+  subagent: ['subagent', 'subagent_fork', 'subagent_oar'],
+};
 const CORE_TOOL_NAMES = new Set(Object.values(CATEGORY_META).flatMap(meta => [...meta.tools]));
 
 /**
@@ -223,6 +227,48 @@ function recentAssistantText(agent, maxMessages = 2) {
 }
 
 /** Install or join the hook where this service actually defines its view. */
+function registrationHook(rawTools) {
+  const registry = rawTools.registrations;
+  return {
+    unfilteredView: scope => registrationView(rawTools, scope),
+    register(controller) {
+      let hook = registry[REGISTRY_HOOK];
+      if (!hook) {
+        // DSH 0.3 roots retain this object. Keep the original definitions for step identity checks.
+        const { get, getAll } = registry;
+        const controllers = [];
+        const owner = scope => controllers.findLast(item => item.ownsAgent(scope));
+        const filteredGet = function (name, scope) {
+          const current = owner(scope);
+          if (current && !current.isToolVisible(scope, name)) return undefined;
+          return get.call(this, name, scope);
+        };
+        const filteredList = function (scope) {
+          const definitions = getAll.call(this, scope);
+          const current = owner(scope);
+          if (!current) return definitions;
+          const state = current.stateFor(scope);
+          return definitions.filter(def => current.isToolVisible(scope, def.name, state));
+        };
+        hook = { controllers, get, getAll, filteredGet, filteredList };
+        Object.defineProperty(registry, REGISTRY_HOOK, { value: hook, configurable: true });
+        registry.get = filteredGet;
+        registry.getAll = filteredList;
+      }
+      hook.controllers.push(controller);
+      return () => {
+        const index = hook.controllers.indexOf(controller);
+        if (index < 0) return;
+        hook.controllers.splice(index, 1);
+        if (hook.controllers.length) return;
+        if (registry.get === hook.filteredGet) registry.get = hook.get;
+        if (registry.getAll === hook.filteredList) registry.getAll = hook.getAll;
+        delete registry[REGISTRY_HOOK];
+      };
+    },
+  };
+}
+
 function ensureViewHook(rawTools) {
   let hostObj = rawTools;
   while (hostObj && !Object.hasOwn(hostObj, 'view')) {
@@ -296,14 +342,31 @@ export function apply(ctx, config = {}) {
   const directoryCall = isPtcMode ? 'await tools.call_directory' : 'call_directory';
   const teamContextTools = ['spawn_teammate', 'wait_agent', 'list_agents', 'interrupt_agent', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'];
   const rawTools = unwrapService(ctx.tools);
-  const viewHook = ensureViewHook(rawTools);
+  const usesRegistry = typeof rawTools.registrations?.getAll === 'function' && typeof rawTools.registrations.get === 'function';
+  const viewHook = usesRegistry ? registrationHook(rawTools) : ensureViewHook(rawTools);
 
   /** Per-agent unlocked state cache, backed by the durable session log. */
   const agentStates = new WeakMap();
   let disposed = false;
 
   function teamMembership(agent) {
-    try { return ctx.get('agentTeams')?.tryMembership?.(agent); } catch { return undefined; }
+    try {
+      const teams = ctx.get('agentTeams');
+      if (teams?.tryMembership) return teams.tryMembership(agent);
+      if (agent && teams?.isEnabled?.(agent)) {
+        const root = ctx.get('subagents')?.rootOf?.(agent);
+        return { role: root && root !== agent ? 'member' : 'lead' };
+      }
+    } catch { return undefined; }
+  }
+
+  function inheritTools(agent, state, parent) {
+    if (!parent || parent === agent || !controller.ownsAgent(parent)) return;
+    const parentState = getAgentState(parent);
+    state.unlockAll = parentState.unlockAll;
+    for (const name of parentState.excluded) state.excluded.add(name);
+    for (const name of parentState.logged) state.inFlight.add(name);
+    for (const name of parentState.inFlight) state.inFlight.add(name);
   }
 
   function getAgentState(agent) {
@@ -319,18 +382,8 @@ export function apply(ctx, config = {}) {
         directoryLoop: { key: '', count: 0, userSeq: -1, assisted: false },
       };
       agentStates.set(agent, state);
-      // If created by a parent agent in Diffusion Mode, inherit parent's unlocked tools
-      try {
-        const initiator = ctx.get('agents')?.currentInitiator?.();
-        if (initiator && initiator !== agent && controller.ownsAgent(initiator)) {
-          const parentState = getAgentState(initiator);
-          if (parentState.unlockAll) state.unlockAll = true;
-          for (const t of parentState.excluded) state.excluded.add(t);
-          for (const t of parentState.logged) state.inFlight.add(t);
-          for (const t of parentState.inFlight) state.inFlight.add(t);
-        }
-      } catch {
-        // Ignore initiator lookup errors
+      if (!usesRegistry) {
+        try { inheritTools(agent, state, ctx.get('agents')?.currentInitiator?.()); } catch {}
       }
     }
     const session = agent?.session;
@@ -338,9 +391,19 @@ export function apply(ctx, config = {}) {
       for (let i = state.seq; i < session.seq; i++) {
         try {
           const ev = session.eventAt(i);
-          if (!ev) continue;
+          if (!ev || ev.surfaceOp?.op === 'replace') continue;
+          if (ev.type === 'assistant/message' || ev.type === 'turn/end') state.retryName = undefined;
           if (ev.type === 'tool/result' || ev.type === 'tool/ptc-dispatch') {
-            const unlocked = ev.data?.meta?.diffusionUnlocked;
+            const { meta, message, name, isError, error } = ev.data ?? {};
+            if (!meta || isError || message?.isError || error || (name && name !== 'call_directory')) continue;
+            if (usesRegistry && ev.type === 'tool/ptc-dispatch' && name !== 'call_directory') continue;
+            if (ev.type === 'tool/result' && (usesRegistry || ev.sourceEventSeqs?.length)) {
+              const source = ev.sourceEventSeqs?.[0];
+              if (!Number.isInteger(source) || source < 0 || source >= i) continue;
+              const call = session.eventAt(source);
+              if (call?.type !== 'tool/call' || call.data?.name !== 'call_directory' || call.data.callId !== message?.toolCallId) continue;
+            }
+            const unlocked = meta.diffusionUnlocked;
             if (Array.isArray(unlocked)) {
               for (const item of unlocked) {
                 if (item === '*') {
@@ -352,7 +415,7 @@ export function apply(ctx, config = {}) {
                 }
               }
             }
-            const unloaded = ev.data?.meta?.diffusionUnloaded;
+            const unloaded = meta.diffusionUnloaded;
             if (Array.isArray(unloaded)) {
               if (unloaded.length > 0) state.pruneRevision++;
               for (const item of unloaded) {
@@ -395,14 +458,15 @@ export function apply(ctx, config = {}) {
       }
       return !presetScopeKey || !rawTools.layers;
     },
-    isToolVisible(agent, toolName) {
+    stateFor: getAgentState,
+    isToolVisible(agent, toolName, currentState) {
       if (INITIAL_TOOLS.has(toolName)) return true;
-      if (toolName === 'send_message') {
+      if (toolName === 'send_message' || (usesRegistry && (toolName === 'structured_output' || toolName === 'list_agents'))) {
         const depth = Math.max(agent?.session?.header?.delegationDepth ?? 0, agent?.options?.subagentDepth ?? 0);
         if (depth > 0) return true;
-        if (teamMembership(agent)) return true;
+        if (toolName === 'send_message' && teamMembership(agent)) return true;
       }
-      const state = getAgentState(agent);
+      const state = currentState ?? getAgentState(agent);
       if (state.excluded.has(toolName)) return false;
       if (state.unlockAll) return true;
       return state.logged.has(toolName) || state.inFlight.has(toolName);
@@ -410,8 +474,8 @@ export function apply(ctx, config = {}) {
     filterView(agent, base) {
       const state = getAgentState(agent);
       if (state.unlockAll && state.excluded.size === 0) return base;
-      for (const name of [...base.visible.keys()]) {
-        if (!controller.isToolVisible(agent, name)) {
+      for (const name of base.visible.keys()) {
+        if (!controller.isToolVisible(agent, name, state)) {
           base.visible.delete(name);
         }
       }
@@ -424,6 +488,13 @@ export function apply(ctx, config = {}) {
     return () => { disposed = true; unregister(); };
   }, 'diffusion.viewHook');
 
+  if (usesRegistry) ctx.on('agent/created', ({ agent, source }) => {
+    const header = agent?.session?.header;
+    if (source !== 'startup' || header?.origin !== 'subagent' || !header.parentSession || !controller.ownsAgent(agent)) return;
+    const parent = ctx.get('agents')?.get?.(header.parentSession);
+    inheritTools(agent, getAgentState(agent), parent);
+  });
+
   /** Build the complete categorized inventory of tools and skills for an agent or preset scope. */
   async function buildInventory(agentOrScope, signal) {
     const inventory = await buildCompleteInventory(ctx, agentOrScope, signal, {
@@ -431,8 +502,9 @@ export function apply(ctx, config = {}) {
       view: viewHook.unfilteredView,
     });
     if (controller.ownsAgent(agentOrScope)) {
+      const state = getAgentState(agentOrScope);
       for (const tool of inventory.allToolsMap.values()) {
-        tool.unlocked = controller.isToolVisible(agentOrScope, tool.name);
+        tool.unlocked = controller.isToolVisible(agentOrScope, tool.name, state);
       }
     }
     return inventory;
@@ -564,7 +636,11 @@ const QUERY_SYNONYMS = {
     const terms = rawTokens.map(token => ({
       alternatives: [token, ...(Object.hasOwn(QUERY_SYNONYMS, token) ? QUERY_SYNONYMS[token] : [])].map(matcher),
     }));
-    const searchText = text => `${text} ${text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')}`.toLowerCase();
+    const searchText = text => {
+      if (!/[A-Z]/.test(text)) return text.toLowerCase();
+      const split = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2');
+      return (split === text ? text : `${text} ${split}`).toLowerCase();
+    };
     // AND across terms is the precise reading of one operation; ANY is the fallback when
     // that reading finds nothing, so a slightly-wrong word still surfaces candidates.
     const matchesQuery = (hay, mode = 'all') => (mode === 'all'
@@ -829,9 +905,8 @@ const QUERY_SYNONYMS = {
     const skillByName = new Map(skills.map(s => [s.name, s]));
 
     const requestedTokens = normalizeTokenList(args.names);
-    if (requestedTokens.length === 0 && typeof args.category === 'string' && args.category.trim()) {
-      requestedTokens.push(args.category.trim());
-    }
+    const byCategory = requestedTokens.length === 0 && typeof args.category === 'string' && args.category.trim();
+    if (byCategory) requestedTokens.push(args.category.trim());
     if (requestedTokens.length === 0) {
       return { text: '# Call Directory · Mount Results\n\nNo tools mounted. Supply exact names or an explicit category to mount; query is for lookup only.', unlocked: [], loadedSkills: [] };
     }
@@ -876,6 +951,13 @@ const QUERY_SYNONYMS = {
           skillsToLoad.add(targetSkillName);
           continue;
         }
+      }
+
+      if (byCategory && categories.has(resolved) && categories.get(resolved).kind !== 'skill') {
+        const members = categories.get(resolved).tools;
+        for (const tool of members) toolsToUnlock.add(tool.name);
+        noteExpansion(token, resolved === lower ? 'category' : 'alias', resolved, members);
+        continue;
       }
 
       if (allToolsMap.has(token)) {
@@ -1076,6 +1158,10 @@ const QUERY_SYNONYMS = {
     }
 
     if (loadedSkills.length > 0) {
+      if (usesRegistry && loadedSkills.some(skill => skill.name === 'office') && allToolNames.has('skill') && !allToolNames.has('document_render')) {
+        const loader = isPtcMode ? 'await tools.skill' : 'skill';
+        lines.push('', `This loads instructions only. To activate the host's document tools, call \`${loader}({ name: "office" })\` separately, then check the \`office\` category.`);
+      }
       lines.push('', `## Loaded Skill Instructions (${loadedSkills.length} skills)`);
       for (const skill of [...loadedSkills].sort((a, b) => compareNames(a.name, b.name))) {
         lines.push('', renderSkillContent(skill));
@@ -1094,22 +1180,26 @@ const QUERY_SYNONYMS = {
   }
 
   /** Stage 4: Unload specific tools or reset the session back to minimal mode to prune context. */
-  async function executeUnload(inventory, args, agent) {
-    const { allToolsMap, categories } = inventory;
-    const allToolNames = new Set(allToolsMap.keys());
+  async function executeUnload(args, agent, signal) {
     const requestedTokens = normalizeTokenList(args.names || args.unload);
-    if (requestedTokens.length === 0 && typeof args.category === 'string' && args.category.trim()) {
-      requestedTokens.push(args.category.trim());
-    }
+    const byCategory = requestedTokens.length === 0 && typeof args.category === 'string' && args.category.trim();
+    if (byCategory) requestedTokens.push(args.category.trim());
 
     const isReset = args.action === 'reset' || requestedTokens.some(token => token === '*' || token.toLowerCase() === 'all');
     const toolsToUnload = new Set();
     const ambiguous = [];
+    const unresolvedTokens = [];
 
+    signal?.throwIfAborted();
     if (!isReset) {
+      const { allToolsMap, categories } = await buildInventory(agent ?? presetScopeKey, signal);
       for (const token of requestedTokens) {
         const lower = token.toLowerCase();
         const resolved = CATEGORY_ALIASES[lower] ?? lower;
+        if (byCategory && categories.has(resolved) && categories.get(resolved).kind !== 'skill') {
+          for (const tool of categories.get(resolved).tools) toolsToUnload.add(tool.name);
+          continue;
+        }
         if (allToolsMap.has(token)) {
           toolsToUnload.add(token);
           continue;
@@ -1137,12 +1227,15 @@ const QUERY_SYNONYMS = {
           for (const tool of suffixCategories[0].tools) toolsToUnload.add(tool.name);
           continue;
         }
-        for (const tName of allToolNames) {
+        let matched = false;
+        for (const tName of allToolsMap.keys()) {
           const tLower = tName.toLowerCase();
           if (tLower === lower || tLower === resolved || (resolved.endsWith('*') && tLower.startsWith(resolved.slice(0, -1)))) {
             toolsToUnload.add(tName);
+            matched = true;
           }
         }
+        if (!matched) unresolvedTokens.push(token);
       }
     }
 
@@ -1155,8 +1248,6 @@ const QUERY_SYNONYMS = {
       state.pruneRevision++;
       if (isReset) {
         state.unlockAll = false;
-        for (const t of state.logged) unloadedRecord.push(t);
-        for (const t of state.inFlight) unloadedRecord.push(t);
         state.logged.clear();
         state.inFlight.clear();
         state.excluded.clear();
@@ -1180,18 +1271,6 @@ const QUERY_SYNONYMS = {
         } catch {}
       }
     }
-
-    const unresolvedTokens = requestedTokens.filter(token => {
-      if (isReset) return false;
-      const lower = token.toLowerCase();
-      if (lower === '*' || lower.toLowerCase() === 'all') return false;
-      const resolved = CATEGORY_ALIASES[lower] ?? lower;
-      return !allToolsMap.has(token) && !allToolsMap.has(resolved)
-        && !toolsForSource(allToolsMap, resolved).length
-        && !categories.has(resolved)
-        && ![...categories.values()].some(cat => cat.id.endsWith(`:${resolved}`))
-        && ![...allToolNames].some(tName => tName.toLowerCase() === lower || tName.toLowerCase() === resolved);
-    });
 
     const lines = [
       '# Call Directory · Dynamic Unload Results',
@@ -1414,16 +1493,15 @@ const QUERY_SYNONYMS = {
       const signal = exec?.signal;
       const stage = directoryStage(args);
       const owned = Boolean(agent && controller.ownsAgent(agent));
-      const user = owned ? recentUserText(agent) : { text: '', seq: -1 };
+      const user = owned && (stage === 'catalog' || stage === 'lookup') ? recentUserText(agent) : { text: '', seq: -1 };
       let loop;
       if (owned && (stage === 'catalog' || stage === 'lookup')) {
         loop = trackDirectoryLoop(agent, stage, args, user.seq);
       } else if (owned) {
         resetDirectoryLoop(agent);
       }
+      if (stage === 'unload' || stage === 'reset') return executeUnload(args, agent, signal);
       const inventory = await buildInventory(agent ?? presetScopeKey, signal);
-
-      const normNames = normalizeTokenList(args.names || args.unload);
 
       if (stage === 'catalog') {
         if (loop && loop.count >= 2) {
@@ -1467,11 +1545,7 @@ const QUERY_SYNONYMS = {
         };
       }
 
-      if (stage === 'unload' || stage === 'reset') {
-        return await executeUnload(inventory, { ...args, names: normNames }, agent);
-      }
-
-      const detailResult = await executeDetailAndUnlock(inventory, { ...args, names: normNames }, agent, signal);
+      const detailResult = await executeDetailAndUnlock(inventory, args, agent, signal);
       return {
         stage: 'detail',
         unlocked: detailResult.unlocked,
@@ -1577,7 +1651,9 @@ const QUERY_SYNONYMS = {
       ...(launchers.includes('subagent') ? ['`subagent` starts with a fresh task context.'] : []),
       ...(launchers.includes('subagent_fork') ? ['`subagent_fork` inherits completed conversation history; current-turn inputs follow its registered contract.'] : []),
       ...(mounted('spawn_teammate') ? ['`spawn_teammate` creates a durable teammate under the host membership contract.'] : []),
-      'Team-only roster/wait tools do not track independent subagents. Each control applies only to agents covered by its registered scope.',
+      usesRegistry
+        ? 'Agent controls cover the registered agent tree and inbox. Shared task operations require Team mode.'
+        : 'Team-only roster/wait tools do not track independent subagents. Each control applies only to agents covered by its registered scope.',
       'Assignment and result contracts retain read-only/approval constraints. An inactive agent status alone does not establish a verified result.',
     ];
   }
@@ -1615,7 +1691,16 @@ const QUERY_SYNONYMS = {
 
     const membership = teamMembership(agent);
     const fullVisible = viewHook.unfilteredView(agent).visible;
-    const mounted = new Set([...fullVisible.keys()].filter(name => controller.isToolVisible(agent, name)));
+    const state = getAgentState(agent);
+    const mounted = new Set();
+    const guidance = new Map();
+    for (const [name, def] of fullVisible) {
+      if (controller.isToolVisible(agent, name, state)) mounted.add(name);
+      const section = def.guidance?.section;
+      if (!usesRegistry || !section) continue;
+      if (!guidance.has(section)) guidance.set(section, { names: [], definition: def.guidance });
+      if (mounted.has(name)) guidance.get(section).names.push(name);
+    }
     const capabilityPolicy = { ...policy, initialTools: new Set() };
     const mountedCategories = new Set([...mounted].map(name => classifyTool(name, capabilityPolicy)));
     const teamUnlocked = Boolean(membership && membership.role !== 'lead') ||
@@ -1639,11 +1724,13 @@ const QUERY_SYNONYMS = {
       return false;
     };
 
-    const filteredSections = result.sections.filter(sec => {
+    const keepSection = sec => {
+      const group = guidance.get(sec.name);
+      if (group && (sec.name.startsWith('tool:') || sec.name.startsWith('mcp:'))) return group.names.length > 0;
       if (sec.name.startsWith('tool:')) {
         const tool = sec.name.slice(5);
-        const groupedTools = TOOL_PROMPT_TOOLS[tool];
-        if (groupedTools && ![...groupedTools].some(name => mounted.has(name))) return false;
+        const groupedTools = Object.hasOwn(TOOL_PROMPT_TOOLS, tool) && TOOL_PROMPT_TOOLS[tool];
+        if (groupedTools) return [...groupedTools].some(name => mounted.has(name));
         if ((fullVisible.has(tool) || CORE_TOOL_NAMES.has(tool)) && !mounted.has(tool)) return false;
       }
       if (sec.name === 'team:policy' && !teamUnlocked) return false;
@@ -1656,10 +1743,27 @@ const QUERY_SYNONYMS = {
       if ((sec.name.startsWith('dsh-computer-use:') || sec.name.startsWith('wincu:')) && !computerUseUnlocked) return false;
       if (sec.name.startsWith('mcp:')) {
         const serverName = sec.name.slice(4);
-        if (!isMcpServerUnlocked(serverName)) return false;
+        if (!isMcpServerUnlocked(serverName) && !(usesRegistry && serverName.endsWith(':tools') && isMcpServerUnlocked(serverName.slice(0, -6)))) return false;
       }
       return true;
-    });
+    };
+    const filteredSections = [];
+    for (const sec of result.sections) {
+      if (sec.retire) {
+        filteredSections.push(sec);
+      } else if (keepSection(sec)) {
+        const group = guidance.get(sec.name);
+        if (sec.name === 'tool:subagent' && typeof group?.definition.text === 'function') {
+          filteredSections.push({ ...sec, text: group.definition.text([...group.names].sort()) });
+        } else {
+          filteredSections.push(sec);
+        }
+      } else if (usesRegistry) {
+        // Incremental prompts retain a previously admitted section until it is explicitly retired.
+        const text = guidance.get(sec.name)?.definition.retirement ?? `The earlier instructions from ${sec.name} no longer apply.`;
+        filteredSections.push({ ...sec, text, interpolate: false, retire: true });
+      }
+    }
 
     const filteredContexts = (result.contexts || []).filter(c => {
       if (c.name === 'team:identity' && !teamUnlocked) return false;
@@ -1667,6 +1771,15 @@ const QUERY_SYNONYMS = {
       if (c.name === 'dsh-image-gen:canvas' && !imageUnlocked) return false;
       return true;
     });
+
+    const retryName = state.retryName;
+    if (retryName && fullVisible.has(retryName)) {
+      const target = JSON.stringify(retryName);
+      const instruction = mounted.has(retryName)
+        ? 'It is now available. Retry the call separately if still needed.'
+        : `Mount it with ${directoryCall}({ action: "detail", names: [${target}] }) before retrying.`;
+      filteredContexts.push({ name: 'diffusion:retry', interpolate: false, text: `The previous call to ${target} did not execute. ${instruction}` });
+    }
 
     // Known host sections are rewritten only when their text still carries the
     // signature they had when the trigger was measured. Anything else passes through.
@@ -1693,7 +1806,27 @@ const QUERY_SYNONYMS = {
     };
   });
 
-  // Strengthened pre-execute listener: intercept locked tool execution before dispatch with clear guidance
+  function makeAvailable(agent, name, available) {
+    const state = getAgentState(agent);
+    const expanded = expandCompanionTools([name], new Set(available.keys()), policy.companionGroups);
+    for (const tool of expanded) {
+      state.inFlight.add(tool);
+      state.excluded.delete(tool);
+    }
+    try { ctx.emit('tools/change'); } catch {}
+  }
+
+  // A 0.3 root may reject an undeclared call before the pre-execute event.
+  if (usesRegistry) ctx.on('tools/result', (exec, result) => {
+    const agent = exec?.agent;
+    if (!result?.isError || result.error?.info?.code !== 'UNKNOWN_TOOL' || !controller.ownsAgent(agent)) return;
+    if (controller.isToolVisible(agent, exec.name)) return;
+    const available = viewHook.unfilteredView(agent).visible;
+    if (!available.has(exec.name)) return;
+    getAgentState(agent).retryName = exec.name;
+    if (config.autoUnlockOnDemand === true) makeAvailable(agent, exec.name, available);
+  });
+
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec?.agent;
     if (!agent || !controller.ownsAgent(agent)) return next();
@@ -1705,14 +1838,7 @@ const QUERY_SYNONYMS = {
     const fullVisible = viewHook.unfilteredView(agent).visible;
     if (fullVisible.has(toolName)) {
       if (config.autoUnlockOnDemand === true) {
-        const state = getAgentState(agent);
-        const allToolNames = new Set(fullVisible.keys());
-        const expanded = expandCompanionTools([toolName], allToolNames, policy.companionGroups);
-        for (const t of expanded) {
-          state.inFlight.add(t);
-          state.excluded.delete(t);
-        }
-        try { ctx.emit('tools/change'); } catch {}
+        makeAvailable(agent, toolName, fullVisible);
         return next();
       }
 

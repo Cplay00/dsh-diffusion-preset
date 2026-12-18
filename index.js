@@ -13,7 +13,7 @@ const GENERATED_MARKER = '<!-- dsh-diffusion-preset:generated-catalog -->';
 /** Optional host-scope catalog export. Agent directories are built in their own scope. */
 export function apply(ctx, config = {}) {
   if (getScopeOf(ctx) !== undefined) return;
-  const root = ctx.root ?? ctx;
+  const root = ctx[Symbol.for('cordis.root')] ?? ('root' in ctx ? ctx.root : ctx);
   const policy = createCatalogPolicy(config);
   let timer;
   let disposed = false;

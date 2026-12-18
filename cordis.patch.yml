@@ -37,6 +37,15 @@
             name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs: !!js >-
+                (() => {
+                  try {
+                    const path = process.getBuiltinModule('path');
+                    const pkg = process.getBuiltinModule('module').createRequire(ctx.baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json');
+                    return [path.join(path.dirname(pkg), 'skills')]
+                  } catch { return [] }
+                })()
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: command-goal
@@ -101,6 +110,8 @@
                   provider: spawn
                   toolName: subagent
                   modelSelectionSettings: true
+                  modelSelection: true
+                  modelDiscovery: true
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
@@ -125,6 +136,12 @@
               searchTimeoutMs: 60000
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
+            disabled: !!js >-
+              !ctx.get('cordisInspect') && !ctx.get('profileContext')?.layers?.some(layer => layer.packageName === '@deepseek-ai/dsh-web-app')
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+            disabled: !!js >-
+              (() => { try { process.getBuiltinModule('module').createRequire(ctx.baseUrl).resolve('@deepseek-ai/dsh-tool-document'); return false } catch { return true } })()
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: tool-plugin-manager
@@ -178,6 +195,15 @@
             name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs: !!js >-
+                (() => {
+                  try {
+                    const path = process.getBuiltinModule('path');
+                    const pkg = process.getBuiltinModule('module').createRequire(ctx.baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json');
+                    return [path.join(path.dirname(pkg), 'skills')]
+                  } catch { return [] }
+                })()
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: command-goal
@@ -242,6 +268,8 @@
                   provider: spawn
                   toolName: subagent
                   modelSelectionSettings: true
+                  modelSelection: true
+                  modelDiscovery: true
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
@@ -268,6 +296,12 @@
               searchTimeoutMs: 60000
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
+            disabled: !!js >-
+              !ctx.get('cordisInspect') && !ctx.get('profileContext')?.layers?.some(layer => layer.packageName === '@deepseek-ai/dsh-web-app')
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+            disabled: !!js >-
+              (() => { try { process.getBuiltinModule('module').createRequire(ctx.baseUrl).resolve('@deepseek-ai/dsh-tool-document'); return false } catch { return true } })()
           - id: tool-presentation
             name: '@deepseek-ai/dsh-agent-tool-presentation'
             config:

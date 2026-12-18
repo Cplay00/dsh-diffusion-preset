@@ -108,7 +108,10 @@ export const CATEGORY_META = {
     title: 'Office Documents & Spreadsheets',
     summary: 'Automate spreadsheets, documents, presentations, and registered office conversions.',
     guidance: 'Office operations address native documents, workbooks, units, sheets or ranges; conversion, recalculation, and rendering are separate operations.',
-    tools: new Set(['office_convert', 'office_recalculate', 'office_render']),
+    tools: new Set([
+      'office_convert', 'office_recalculate', 'office_render',
+      'document_convert', 'document_recalculate', 'document_render',
+    ]),
   },
   'web-search': {
     source: 'core:web',
@@ -129,7 +132,19 @@ export const CATEGORY_META = {
     title: 'Worktrees & Harness Management',
     summary: 'Create worktrees and inspect harness services and plugin state.',
     guidance: 'Worktree and inspection operations address checkouts or harness services. Service state and repository history are different data sources.',
-    tools: new Set(['create_worktree', 'cordis_inspect_list', 'cordis_inspect_query']),
+    tools: new Set(['create_worktree', 'enter_worktree', 'exit_worktree', 'cordis_inspect', 'cordis_inspect_list', 'cordis_inspect_query']),
+  },
+  'exec-host': {
+    source: 'core:exec-host',
+    title: 'Execution Hosts',
+    summary: 'List configured hosts or select the host for subsequent operations.',
+    tools: new Set(['list_host', 'change_host']),
+  },
+  'session-control': {
+    source: 'core:session-control',
+    title: 'Session Messaging',
+    summary: 'Send a message to another session on explicit user request.',
+    tools: new Set(['session_send_message']),
   },
   'terminal': {
     source: 'core:terminal',
@@ -216,6 +231,9 @@ export const CATEGORY_ALIASES = {
   shell: 'terminal',
   session: 'session',
   sessions: 'session',
+  '会话消息': 'session-control',
+  '执行主机': 'exec-host',
+  hosts: 'exec-host',
   git: 'dev',
   worktree: 'dev',
   '终端': 'terminal',
@@ -230,6 +248,8 @@ export const CATEGORY_ALIASES = {
   // Feature plugins & MCP aliases
   univer: 'office',
   office: 'office',
+  document: 'office',
+  documents: 'office',
   doc: 'office',
   docs: 'office',
   docx: 'office',
@@ -539,6 +559,8 @@ export const SOURCE_CATEGORIES = {
   'core:office': 'office',
   'core:dev': 'dev',
   'core:terminal': 'terminal',
+  'core:exec-host': 'exec-host',
+  'core:session-control': 'session-control',
   'core:session': 'session',
   'core:search': 'file-search',
   'core:web': 'web-search',
@@ -589,9 +611,14 @@ export function createCatalogPolicy(config = {}) {
   }
   const categories = Object.fromEntries(Object.entries(config.categories ?? CATEGORY_META)
     .map(([id, meta]) => [id, { ...meta, tools: new Set(meta.tools ?? []) }]));
+  const categoryByTool = new Map();
+  for (const [id, category] of Object.entries(categories)) {
+    for (const name of category.tools) if (!categoryByTool.has(name)) categoryByTool.set(name, id);
+  }
   return {
     initialTools,
     categories,
+    categoryByTool,
     sourceCategories: Object.assign(Object.create(null), config.sourceCategories ?? SOURCE_CATEGORIES),
     aliases: Object.assign(Object.create(null), config.aliases ?? CATEGORY_ALIASES),
     pluginFamilies: (config.pluginFamilies ?? KNOWN_PLUGIN_FAMILIES)
@@ -705,6 +732,8 @@ export function inferSkillCompanions(skill) {
   }
   if (/\b(git|worktree)\b/.test(text)) {
     companions.add('create_worktree');
+    companions.add('enter_worktree');
+    companions.add('exit_worktree');
     companions.add('core:file');
   }
   if (/\b(open-design|design system|figma)\b/.test(text)) {
@@ -722,8 +751,7 @@ export function inferSkillCompanions(skill) {
   return [...companions];
 }
 
-export function classifyToolSource(toolName, policy = createCatalogPolicy()) {
-  if (policy.initialTools.has(toolName)) return 'initial';
+function resolveSource(toolName, family, exactSource) {
   if (toolName.startsWith('mcp__')) {
     // Server names may contain single underscores, so the separator is the last
     // double underscore before the tool segment rather than the first one.
@@ -739,13 +767,8 @@ export function classifyToolSource(toolName, policy = createCatalogPolicy()) {
   ) {
     return 'mcp:resources';
   }
-  for (const family of policy.pluginFamilies) {
-    if (family.prefix && toolName.startsWith(family.prefix)) return family.source ?? family.id;
-    if (family.exact && family.exact.has(toolName)) return family.source ?? family.id;
-  }
-  for (const [catId, meta] of Object.entries(policy.categories)) {
-    if (meta.tools.has(toolName)) return meta.source ?? catId;
-  }
+  if (family) return family.source ?? family.id;
+  if (exactSource !== undefined) return exactSource;
 
   // Core tool families whose names are stable but whose exact members change
   // across host releases. Prefixes keep renamed siblings in the same category.
@@ -770,15 +793,23 @@ export function classifyToolSource(toolName, policy = createCatalogPolicy()) {
   return separator > 0 ? `plugin:${toolName.slice(0, separator).toLowerCase()}` : 'plugin:other';
 }
 
-/** Exact configured categories win; otherwise map the discovered source to a capability. */
-export function classifyTool(toolName, policy = createCatalogPolicy()) {
-  const source = classifyToolSource(toolName, policy);
-  if (source === 'initial') return source;
-  for (const [id, meta] of Object.entries(policy.categories)) {
-    if (meta.tools.has(toolName)) return id;
-  }
+/** An exact category can override the capability without changing the provider. */
+function classifyRegistration(toolName, policy) {
+  if (policy.initialTools.has(toolName)) return { category: 'initial', source: 'initial' };
+  const exact = policy.categoryByTool
+    ? policy.categoryByTool.get(toolName)
+    : Object.keys(policy.categories).find(id => policy.categories[id].tools.has(toolName));
   const family = policy.pluginFamilies.find(f => (f.prefix && toolName.startsWith(f.prefix)) || f.exact?.has(toolName));
-  return family?.id ?? policy.sourceCategories[source] ?? source;
+  const source = resolveSource(toolName, family, exact === undefined ? undefined : policy.categories[exact].source ?? exact);
+  return { category: exact ?? family?.id ?? policy.sourceCategories[source] ?? source, source };
+}
+
+export function classifyToolSource(toolName, policy = createCatalogPolicy()) {
+  return classifyRegistration(toolName, policy).source;
+}
+
+export function classifyTool(toolName, policy = createCatalogPolicy()) {
+  return classifyRegistration(toolName, policy).category;
 }
 
 /** Source selectors retain their original provider scope after functional merging. */
@@ -838,6 +869,22 @@ export function renderSkillContent(skill) {
   ].join('\n');
 }
 
+export const REGISTRY_HOOK = Symbol.for('dsh.diffusion.registrationHook.v1');
+
+/** Read the scoped registrations before presentation, including the bindings behind run_code. */
+export function registrationView(tools, scope) {
+  const registry = tools.registrations;
+  const getAll = registry[REGISTRY_HOOK]?.getAll ?? registry.getAll;
+  const visible = new Map();
+  for (const def of getAll.call(registry, scope)) {
+    if (visible.has(def.name) && visible.get(def.name) !== def) {
+      throw new Error(`Multiple tool definitions in scope for "${def.name}".`);
+    }
+    visible.set(def.name, def);
+  }
+  return { visible };
+}
+
 /** Build complete inventory map for a tool set and skills set. */
 export async function buildCompleteInventory(ctx, targetScope, signal, options = {}) {
   signal?.throwIfAborted();
@@ -848,6 +895,8 @@ export async function buildCompleteInventory(ctx, targetScope, signal, options =
   let fullView;
   if (options.view) {
     fullView = options.view(targetScope);
+  } else if (typeof rawTools.registrations?.getAll === 'function') {
+    fullView = registrationView(rawTools, targetScope);
   } else if (hook?.origView) {
     hook.bypass++;
     try {
@@ -861,10 +910,8 @@ export async function buildCompleteInventory(ctx, targetScope, signal, options =
     fullView = { visible: new Map() };
   }
 
-  const mergedDefs = new Map(fullView.visible.entries());
-
   const allToolsMap = new Map();
-  for (const [tName, def] of mergedDefs.entries()) {
+  for (const [tName, def] of fullView.visible) {
     const schema = typeof rawTools.schemaOf === 'function'
       ? rawTools.schemaOf(def, false)
       : { name: def.name, description: def.description ?? '', parameters: def.parameters ?? {} };
@@ -872,8 +919,7 @@ export async function buildCompleteInventory(ctx, targetScope, signal, options =
       name: tName,
       description: registeredDescription(schema.description, def.description),
       parameters: schema.parameters ?? def.parameters ?? {},
-      category: classifyTool(tName, policy),
-      source: classifyToolSource(tName, policy),
+      ...classifyRegistration(tName, policy),
       unlocked: policy.initialTools.has(tName),
     });
   }

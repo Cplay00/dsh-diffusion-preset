@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/Cplay00/dsh-diffusion-preset/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/topic-dsh--plugin-orange.svg" alt="dsh-plugin"></a>
-  <a href="https://github.com/Cplay00/dsh-diffusion-preset"><img src="https://img.shields.io/badge/version-1.3.1-emerald.svg" alt="Version"></a>
+  <a href="https://github.com/Cplay00/dsh-diffusion-preset"><img src="https://img.shields.io/badge/version-1.4.0-emerald.svg" alt="Version"></a>
 </p>
 
 [English](#english) | [中文说明](#中文说明) | [更新日志](CHANGELOG.md)
@@ -58,10 +58,12 @@
 
 ### 📦 安装方式
 
-在 DeepSeek Harness 终端中执行：
+桌面版在「插件 → 添加插件」中选择 GitHub 仓库 `Cplay00/dsh-diffusion-preset`。通过本地目录链接开发时，修改代码后可在插件页重启宿主以加载新版。
+
+使用 DSH 0.3 CLI 时，指定要安装到的 profile。以下示例使用 `web`。
 
 ```bash
-dsh plugin add Cplay00/dsh-diffusion-preset
+dsh plugin --profile web add github:Cplay00/dsh-diffusion-preset
 ```
 
 安装完成后，在新建会话的预设下拉列表中选择 **「扩散模式」** 或 **「扩散模式 (PTC)」** 即可启用。
@@ -216,7 +218,9 @@ dsh plugin add Cplay00/dsh-diffusion-preset
 | `terminal` / `终端` / `shell` | `terminal` | Shell 命令执行、交互式终端会话与长命令执行 |
 | `web` / `search` / `tavily` / `crawl` / `extract` / `网页` / `搜索` / `抓取` / `爬虫` / `调研` | `web-search` | 网页搜索、搜索引擎查询、URL 获取、正文提取、站点映射、爬虫与调研；跨提供方统一检索 |
 | `dev` / `git` / `worktree` | `dev` | Git 工作树操作与宿主管理；普通 Git 命令仍可使用终端 |
-| `office` / `univer` / `文档` / `表格` | `office` | 办公文档、表格的读写、交互、渲染与导出 |
+| `office` / `document` / `univer` / `文档` / `表格` | `office` | 办公文档、表格的读写、交互、渲染与导出 |
+| `exec-host` / `hosts` / `执行主机` | `exec-host` | 查看或切换后续工具调用的执行主机 |
+| `session-control` / `会话消息` | `session-control` | 用户明确要求时向独立会话发送消息 |
 | `browser` / `chrome` / `浏览器` | `browser` | 会话内浏览器自动化与页面操作 |
 | `image` / `canvas` / `图片` / `生图` | `image` | AI 图像生成、图像编辑与无限画布工作台 |
 | `memory` / `记忆` / `持久化` | `memory` | 跨会话持久化知识库与记忆图谱 |
@@ -312,6 +316,12 @@ PTC 的目录、翻页、挂载、卸载与守卫示例均使用 `await tools.ca
 
 **卸载结果区分三种情况。** `unload` 未改变任何状态时，报告会分别说明：名字确实存在但本来就未挂载、属于初始工具集因而不可卸载、以及根本没有匹配的已注册工具或分类（最后一种会提示用 `lookup` 核对名称，并说明名称在此处区分大小写）。这避免了"已卸载"和"名字打错"共用一句含糊提示。
 
+#### 0.3 文档工具与同名分类
+
+`names` 按精确名称选择工具或技能。省略 `names` 时，`detail` 和 `unload` 的 `category` 优先选择整类。例如 `names: ["subagent"]` 只选启动工具，`category: "subagent"` 展开该类的所有已注册工具。
+
+DSH 0.3 在激活 `office` 技能后按会话注册文档工具。若目录里尚未出现这些工具，先挂载 `skill`，再单独调用 `skill({ name: "office" })`，最后按 `category: "office"` 挂载，或按名称选择 `document_render`、`document_convert`、`document_recalculate`。PTC 使用 `await tools.skill(...)`。通过目录读取 `skill:office` 只会加载说明，不会触发宿主的工具注册事件。
+
 #### 协作能力与契约
 
 预设只负责能力发现与调用说明，不建议何时委派、是否并行、选择独立子智能体还是团队，也不规定团队规模。初始提示只给出当前作用域注册的能力种类数量，不列举分类 ID，也不点名任何尚未启用的能力；完整分类与候选通过 `catalog`/`lookup` 获取。不单独突出协作能力；完整参数仍按需挂载。已知名称可直接挂载，多词检索无匹配不代表工具不存在。
@@ -334,9 +344,9 @@ Windows 默认开放已注册的 `pwsh`。如果宿主也注册了 `win_bash`，
 
 工具 Schema 与可识别的原生操作说明同步按需展开：组合说明跟随组内已挂载工具，卸载后收起。图片默认配置仅在生成/编辑工具可用时注入，画布状态跟随相关图片/画布能力。权限与审批策略、已分配成员身份及未知提示段落保留宿主规则。
 
-兼容宿主须提供 `tools.view(scope)`（返回含 `visible: Map` 的视图）、`tools.register`、`systemPrompt.section`、`skills.list/get`、`workingDirectory.ensure`、Cordis 的事件及 effect 生命周期。预设隔离还依赖 DSH 的 `dsh.scope` 与工具层 `layers.scoped/chainLayers`；PTC 另外要求宿主提供 `run_code` 运行器和 `@deepseek-ai/dsh-agent-tool-presentation`。工具呈现插件也用于 Native 预设，以覆盖宿主默认值。完整预设的内置插件必须能由该 DSH 安装解析。
+**DSH 版本范围为 `>=0.2.1-rc.3 <0.4.0-0`**。本次在 Windows `0.3.0-rc.4` 上通过预设服务创建 Native 和 PTC 会话，使用本地脚本化模型验证实际工具调用。早期版本的 Windows 会话创建验证覆盖 `0.2.1-rc.3` 至 `0.2.1-rc.5` 和 `0.2.2-rc.1`。Linux/macOS 的 shell 分支由 `process.platform` 选择。
 
-**支持的 DSH 客户端版本**为 **`>=0.2.1-rc.3 <0.3.0`**，包括此范围内的 alpha 和 RC 预发布版本。Native 和 PTC 的会话创建已在 Windows 上验证，覆盖 `0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5` 和 `0.2.2-rc.1`。Linux/macOS 的 shell 分支由 `process.platform` 选择。
+0.3 使用工具服务的 `registrations.get/getAll`，在宿主按作用域筛选后控制 Native 声明和 PTC 绑定。该注册表属于宿主内部接口，后续 RC 若改变接口需重新验证。0.2 继续使用 `tools.view(scope)`。两者均依赖 DSH 的作用域、工具层、技能、工作目录、系统提示和 Cordis 生命周期。PTC 还需要宿主提供 `run_code` 运行器。0.3 的每个模型步骤使用固定的工具声明，请在下一步调用新挂载的工具。
 
 将运行时选项放入 `dsh-diffusion-preset/runtime-v2` 插件的 `config`；旧入口 `/runtime` 使用同一实现。Native 与 PTC 预设各自配置，`mode` 分别保留 `native` 或 `ptc`。
 
@@ -355,7 +365,7 @@ Windows 默认开放已注册的 `pwsh`。如果宿主也注册了 `win_bash`，
 | `guide` | `false` 关闭系统提示中的运行时说明；目录中的分类说明由 `categoryGuidance` 独立控制。 |
 | `promptRiskControl` | 默认 `neutral`。仅对已知会触发上游累计式内容筛查的 DSH 宿主提示段与两条运行时上下文标识做中性化重写；`strip` 直接移除这些段与上下文；`false` 保留宿主原文。按段名 + 签名匹配，宿主改写措辞时自动跳过。 |
 | `usageReminder` | 自定义目录尾部说明，或用 `false` 关闭；默认只说明分类、排序和挂载语义，不推荐分类、工具或提供方。 |
-| `autoUnlockOnDemand` | 默认 `false`。设为 `true` 时，模型直接调用已注册但未挂载的工具会先自动挂载再放行，而不是返回门禁拒绝。自动挂载只作用于当前会话，不写入会话日志，恢复会话后需要重新挂载；`unload` 仍可卸载。 |
+| `autoUnlockOnDemand` | 默认 `false`。开启后，0.2 可在执行前挂载。0.3 Native 若因未声明而拒绝已注册的工具，预设会为下一步挂载，原调用没有执行，需单独重试。PTC 访问不存在的 SDK 函数时，须先通过目录挂载。自动挂载仅在当前会话生效，恢复后需要重新挂载。 |
 
 例如运行时配置：
 
@@ -428,10 +438,10 @@ Traditional AI agent workflows inject full schemas for dozens of tools and volum
 
 ### 📦 Installation
 
-Supported DSH clients satisfy `>=0.2.1-rc.3 <0.3.0`, including alpha and RC versions within that range.
+Supported DSH clients satisfy `>=0.2.1-rc.3 <0.4.0-0`. Native and PTC were tested on Windows with DSH `0.3.0-rc.4` and a scripted local model. In the desktop app, add the GitHub repository from the Plugins page. For the CLI, specify the target profile, such as `web`.
 
 ```bash
-dsh plugin add Cplay00/dsh-diffusion-preset
+dsh plugin --profile web add github:Cplay00/dsh-diffusion-preset
 ```
 
 Select **"Diffusion Mode"** or **"Diffusion Mode (PTC)"** when launching a session.
