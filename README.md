@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/Cplay00/dsh-diffusion-preset/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
   <a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/topic-dsh--plugin-orange.svg" alt="dsh-plugin"></a>
-  <a href="https://github.com/Cplay00/dsh-diffusion-preset"><img src="https://img.shields.io/badge/version-1.4.0-emerald.svg" alt="Version"></a>
+  <a href="https://github.com/Cplay00/dsh-diffusion-preset"><img src="https://img.shields.io/badge/version-1.4.1-emerald.svg" alt="Version"></a>
 </p>
 
 [English](#english) | [中文说明](#中文说明) | [更新日志](CHANGELOG.md)
@@ -58,7 +58,7 @@
 
 ### 📦 安装方式
 
-桌面版在「插件 → 添加插件」中选择 GitHub 仓库 `Cplay00/dsh-diffusion-preset`。通过本地目录链接开发时，修改代码后可在插件页重启宿主以加载新版。
+桌面版打开「插件 → 添加插件」，粘贴 `https://github.com/Cplay00/dsh-diffusion-preset`。通过本地目录链接开发时，修改代码后请重新启动 DSH 加载新版。
 
 使用 DSH 0.3 CLI 时，指定要安装到的 profile。以下示例使用 `web`。
 
@@ -314,7 +314,7 @@ PTC 的目录、翻页、挂载、卸载与守卫示例均使用 `await tools.ca
 
 **shell 替代时提醒一次，且不点名。** 若 shell 命令（列目录、按内容检索等）完成了本可由会话内某项能力直接承担的工作，下一轮系统提示会追加一句说明，提示先确认已有能力是否已覆盖该操作，而不是继续搭建 shell 管道。该说明不出现任何工具名或调用语法，不修改工具结果，每个会话至多一次；Git、构建、测试等普通 shell 工作不触发。
 
-**卸载结果区分三种情况。** `unload` 未改变任何状态时，报告会分别说明：名字确实存在但本来就未挂载、属于初始工具集因而不可卸载、以及根本没有匹配的已注册工具或分类（最后一种会提示用 `lookup` 核对名称，并说明名称在此处区分大小写）。这避免了"已卸载"和"名字打错"共用一句含糊提示。
+**卸载结果。** `unloaded` 只记录实际卸载的工具，`reset` 用 `"*"` 表示重置。报告会区分未挂载的工具、初始工具、当前代理必须保留的工具，以及没有匹配的名称或分类。初始工具和代理必需的工具在 `reset` 后仍可用。
 
 #### 0.3 文档工具与同名分类
 
@@ -327,6 +327,8 @@ DSH 0.3 在激活 `office` 技能后按会话注册文档工具。若目录里�
 预设只负责能力发现与调用说明，不建议何时委派、是否并行、选择独立子智能体还是团队，也不规定团队规模。初始提示只给出当前作用域注册的能力种类数量，不列举分类 ID，也不点名任何尚未启用的能力；完整分类与候选通过 `catalog`/`lookup` 获取。不单独突出协作能力；完整参数仍按需挂载。已知名称可直接挂载，多词检索无匹配不代表工具不存在。
 
 相关工具挂载后，补充其上下文和控制范围：`subagent` 使用独立任务上下文，`subagent_fork` 继承已完成的会话历史，`spawn_teammate` 创建持久团队成员。当前轮输入遵循启动工具的实际契约。`team` 分类检索也可发现已注册的共享控制工具 `list_agents`、`send_message`、`interrupt_agent`，保留它们原有的分类、来源和原生说明；按名称只挂载所选工具，显式整类挂载仍按分类自身的工具集合执行。
+
+DSH 0.3 的子智能体启动时可继承同一预设下父代理当前的挂载状态。恢复子会话时，只重放子智能体自己的目录操作，跳过分叉复制的父会话记录。需要在恢复后继续使用的工具，可在子会话中通过 `detail` 显式挂载。
 
 已分配成员保留必要的身份和宿主规则。工具控制范围以注册契约为准，Team 专用控制不代表独立子智能体控制；`inactive` 状态本身不证明已得到有效结果。用户／工作区规则、只读要求及审批边界持续有效。
 
@@ -394,7 +396,9 @@ exportCatalog: true
 catalogPath: Diffusion Mode Call Directory.md
 ```
 
-`catalogPath` 可为绝对路径，或相对当前工作区的路径，父目录须已存在。每次刷新都会重新解析工作区。只覆盖带本插件生成标记的文件；已有普通文件保持不变并报告错误。导出反映**宿主作用域**，不会混入任意会话私有工具；会话完整目录请使用该会话的 `call_directory()`。宿主也支持上表的目录分类、初始工具及提示选项；两处配置互相独立。
+`catalogPath` 可以是绝对路径，也可以相对于宿主默认目录 `workingDirectory.defaultDirectory`。宿主未提供默认目录时，使用进程工作目录。切换会话工作区不会改变导出位置。父目录须已存在，插件只覆盖带生成标记的文件，遇到普通文件会保留原文件并报告错误。
+
+导出反映**宿主作用域**，不包含会话私有工具。查看某个会话的完整目录请在该会话中使用 `call_directory()`。宿主也支持上表的目录分类、初始工具及提示选项，两处配置互相独立。
 
 #### 验证范围
 
@@ -438,7 +442,7 @@ Traditional AI agent workflows inject full schemas for dozens of tools and volum
 
 ### 📦 Installation
 
-Supported DSH clients satisfy `>=0.2.1-rc.3 <0.4.0-0`. Native and PTC were tested on Windows with DSH `0.3.0-rc.4` and a scripted local model. In the desktop app, add the GitHub repository from the Plugins page. For the CLI, specify the target profile, such as `web`.
+Supported DSH clients satisfy `>=0.2.1-rc.3 <0.4.0-0`. Native and PTC were tested on Windows with DSH `0.3.0-rc.4` and a scripted local model. In the desktop app, open Plugins → Add Plugin and paste `https://github.com/Cplay00/dsh-diffusion-preset`. For the CLI, specify the target profile, such as `web`.
 
 ```bash
 dsh plugin --profile web add github:Cplay00/dsh-diffusion-preset

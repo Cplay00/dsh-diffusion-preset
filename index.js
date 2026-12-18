@@ -30,7 +30,6 @@ export function apply(ctx, config = {}) {
       root[SHARED_CATALOG_SYM] = latestSnapshot;
       if (config.exportCatalog !== true) return;
 
-      // Resolve on every refresh so switching workspaces changes the destination.
       const workspaceDir = ctx.workingDirectory?.defaultDirectory || process.cwd();
       const catalogPath = resolve(workspaceDir, config.catalogPath ?? 'Diffusion Mode Call Directory.md');
       const digest = JSON.stringify({

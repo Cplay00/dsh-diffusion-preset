@@ -370,10 +370,13 @@ export function apply(ctx, config = {}) {
   }
 
   function getAgentState(agent) {
+    const session = agent?.session;
     let state = agentStates.get(agent);
     if (!state) {
+      // Fork seeds end at the last completed turn. Only the child's own events describe its mounts.
+      const inherited = usesRegistry && session?.header?.origin === 'subagent' ? session.inheritedEventCount : 0;
       state = {
-        seq: 0,
+        seq: Number.isSafeInteger(inherited) && inherited > 0 && inherited <= session.seq ? inherited : 0,
         pruneRevision: 0,
         logged: new Set(),
         inFlight: new Set(),
@@ -386,7 +389,6 @@ export function apply(ctx, config = {}) {
         try { inheritTools(agent, state, ctx.get('agents')?.currentInitiator?.()); } catch {}
       }
     }
-    const session = agent?.session;
     if (session && typeof session.seq === 'number' && session.seq > state.seq && typeof session.eventAt === 'function') {
       for (let i = state.seq; i < session.seq; i++) {
         try {
@@ -441,6 +443,12 @@ export function apply(ctx, config = {}) {
     return state;
   }
 
+  function requiredByContext(agent, name) {
+    if (name !== 'send_message' && !(usesRegistry && (name === 'structured_output' || name === 'list_agents'))) return false;
+    const depth = Math.max(agent?.session?.header?.delegationDepth ?? 0, agent?.options?.subagentDepth ?? 0);
+    return depth > 0 || (name === 'send_message' && Boolean(teamMembership(agent)));
+  }
+
   const controller = {
     rawTools,
     presetScopeKey,
@@ -460,12 +468,7 @@ export function apply(ctx, config = {}) {
     },
     stateFor: getAgentState,
     isToolVisible(agent, toolName, currentState) {
-      if (INITIAL_TOOLS.has(toolName)) return true;
-      if (toolName === 'send_message' || (usesRegistry && (toolName === 'structured_output' || toolName === 'list_agents'))) {
-        const depth = Math.max(agent?.session?.header?.delegationDepth ?? 0, agent?.options?.subagentDepth ?? 0);
-        if (depth > 0) return true;
-        if (toolName === 'send_message' && teamMembership(agent)) return true;
-      }
+      if (INITIAL_TOOLS.has(toolName) || requiredByContext(agent, toolName)) return true;
       const state = currentState ?? getAgentState(agent);
       if (state.excluded.has(toolName)) return false;
       if (state.unlockAll) return true;
@@ -1243,6 +1246,7 @@ const QUERY_SYNONYMS = {
     /** Split "already off" from "no such tool": the old single message could not tell them apart. */
     const alreadyOff = [];
     const initialKept = [];
+    const contextKept = [];
     if (agent && controller.ownsAgent(agent)) {
       const state = getAgentState(agent);
       state.pruneRevision++;
@@ -1255,7 +1259,8 @@ const QUERY_SYNONYMS = {
       } else {
         for (const tName of toolsToUnload) {
           if (INITIAL_TOOLS.has(tName)) { initialKept.push(tName); continue; }
-          if (controller.isToolVisible(agent, tName)) {
+          if (requiredByContext(agent, tName)) { contextKept.push(tName); continue; }
+          if (controller.isToolVisible(agent, tName, state)) {
             state.logged.delete(tName);
             state.inFlight.delete(tName);
             state.excluded.add(tName);
@@ -1277,11 +1282,12 @@ const QUERY_SYNONYMS = {
       ...ambiguous.map(({ token, categories }) => ambiguousCategoryMessage(token, categories)),
       '',
       isReset
-        ? '🔄 **Current session has been reset to the minimal initial state** (only basic tools retained).'
+        ? '🔄 **Current session has been reset to the minimal initial state** (basic and context-required tools retained).'
         : unloadedRecord.length > 0
           ? `🔻 **Successfully unloaded tools (${unloadedRecord.length})**: ${unloadedRecord.sort(compareNames).map(t => `\`${t}\``).join(', ')}`
           : '⚠️ **Nothing changed by this call.**',
       ...(alreadyOff.length ? [`- Already not mounted, so nothing to remove: ${alreadyOff.sort(compareNames).map(t => `\`${t}\``).join(', ')}.`] : []),
+      ...(contextKept.length ? [`- Required by this agent and not unloadable: ${contextKept.sort(compareNames).map(t => `\`${t}\``).join(', ')}.`] : []),
       ...(initialKept.length ? [`- Always available in the initial set and not unloadable: ${initialKept.sort(compareNames).map(t => `\`${t}\``).join(', ')}. Use \`reset\` semantics only for mounted tools; initial tools stay reachable by design.`] : []),
       ...(unresolvedTokens.length ? [`- No registered tool or category matches: ${unresolvedTokens.sort(compareNames).map(t => `\`${t}\``).join(', ')}. Check the exact name with \`${directoryCall}({ action: "lookup", query: "<keyword>" })\`. Names are case-sensitive here.`] : []),
       '',
